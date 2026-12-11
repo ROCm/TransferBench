@@ -7052,92 +7052,122 @@ const auto& AmdSmiFabricInfoV1(const T& info)
 //========================================================================================
 
   // Execute a single DMA Transfer
+  // Execute DMA Transfers [first, first + count) of an executor from the calling thread:
+  // every Transfer is enqueued first, then all of them are waited for.
   static ErrResult ExecuteDmaTransfer(int           const  iteration,
-                                      bool          const  useSubIndices,
-                                      int           const  exeIndex,
-                                      hipStream_t   const  stream,
-                                      hipEvent_t    const  startEvent,
-                                      hipEvent_t    const  stopEvent,
                                       ConfigOptions const& cfg,
-                                      TransferResources&   resources)
+                                      int           const  exeIndex,
+                                      ExeInfo&             exeInfo,
+                                      int           const  first,
+                                      int           const  count)
   {
-    auto cpuStart = std::chrono::high_resolution_clock::now();
-
-    int numDsts = (int)resources.dstMem.size();
+    using Clock = std::chrono::high_resolution_clock;
     ERR_CHECK(hipSetDevice(exeIndex));
-    int subIterations = 0;
-    size_t const initOffset = cfg.data.byteOffset / sizeof(float);
-    float* const src = resources.srcMem[0] + initOffset;
-    if (!useSubIndices && !cfg.dma.useHsaCopy) {
-      if (cfg.general.useHipEvents)
-        ERR_CHECK(hipEventRecord(startEvent, stream));
 
+    bool   const useHipCopy   = !exeInfo.useSubIndices && !cfg.dma.useHsaCopy;
+    bool   const useHipEvents = useHipCopy && cfg.general.useHipEvents;
+    int    const numSubIters  = cfg.general.numSubIterations;
+    size_t const initOffset   = cfg.data.byteOffset / sizeof(float);
+    std::vector<Clock::time_point> cpuStart(count), cpuEnd(count);
+
+    if (useHipCopy) {
       // Force the use of SDMA engine if possible
 #if defined(__HIP_PLATFORM_AMD__) && defined(HIP_VERSION_MAJOR) && (HIP_VERSION_MAJOR >= 6)
       hipMemcpyKind memcpyKind = hipMemcpyDeviceToDeviceNoCU;
 #endif
+      // Enqueue every Transfer
+      for (int k = 0; k < count; k++) {
+        int const i = first + k;
+        TransferResources& rss    = exeInfo.resources[i];
+        hipStream_t const  stream = exeInfo.streams[i];
+        float* const       src    = rss.srcMem[0] + initOffset;
 
-      // Use DMA copy engine
-      do {
-        // Queue for each output location
-        for (int dstIdx = 0; dstIdx < numDsts; dstIdx++) {
-          float* const dst = resources.dstMem[dstIdx] + initOffset;
+        cpuStart[k] = Clock::now();
+        if (useHipEvents) ERR_CHECK(hipEventRecord(exeInfo.startEvents[i], stream));
+        for (int sub = 0; sub < numSubIters; sub++) {
+          // Queue for each output location
+          for (size_t d = 0; d < rss.dstMem.size(); d++) {
+            float* const dst = rss.dstMem[d] + initOffset;
 #if defined(CUMEM_ENABLED)
-          ERR_CHECK(cuMemcpyAsync((CUdeviceptr)dst,
-                                  (CUdeviceptr)src,
-                                  resources.numBytes, stream));
+            ERR_CHECK(cuMemcpyAsync((CUdeviceptr)dst, (CUdeviceptr)src, rss.numBytes, stream));
 #else
-          ERR_CHECK(hipMemcpyAsync(dst, src, resources.numBytes,
-                                   memcpyKind, stream));
+            ERR_CHECK(hipMemcpyAsync(dst, src, rss.numBytes, memcpyKind, stream));
 #endif
+          }
         }
-      } while (++subIterations != cfg.general.numSubIterations);
+        if (useHipEvents) ERR_CHECK(hipEventRecord(exeInfo.stopEvents[i], stream));
+      }
 
-      if (cfg.general.useHipEvents)
-        ERR_CHECK(hipEventRecord(stopEvent, stream));
-      ERR_CHECK(hipStreamSynchronize(stream));
+      // Wait for every Transfer
+      if (!useHipEvents) {
+        // CPU timing: observe each Transfer's own completion by polling all of them together
+        std::vector<char> done(count, 0);
+        for (int remaining = count; remaining > 0; ) {
+          for (int k = 0; k < count; k++) {
+            if (done[k]) continue;
+            hipError_t const status = hipStreamQuery(exeInfo.streams[first + k]);
+            if (status == hipErrorNotReady) continue;
+            ERR_CHECK(status);
+            cpuEnd[k] = Clock::now();
+            done[k]   = 1;
+            remaining--;
+          }
+        }
+      }
+      for (int k = 0; k < count; k++)
+        ERR_CHECK(hipStreamSynchronize(exeInfo.streams[first + k]));
     } else {
 #if defined(__NVCC__)
       return {ERR_FATAL, "HSA copy not supported on NVIDIA hardware"};
 #else
-      // Use HSA async copy
-      do {
-        hsa_signal_store_screlease(resources.signal, numDsts);
-        for (int dstIdx = 0; dstIdx < numDsts; dstIdx++) {
-          float* const dst = resources.dstMem[dstIdx] + initOffset;
-          if (!useSubIndices) {
-            ERR_CHECK(hsa_amd_memory_async_copy(dst, resources.dstAgent[dstIdx],
-                                                src, resources.srcAgent,
-                                                resources.numBytes, 0, NULL,
-                                                resources.signal));
-          } else {
-            HSA_CALL(hsa_amd_memory_async_copy_on_engine(dst, resources.dstAgent[dstIdx],
-                                                         src, resources.srcAgent,
-                                                         resources.numBytes, 0, NULL,
-                                                         resources.signal,
-                                                         resources.sdmaEngineId, true));
+      // Use HSA async copy (optionally on a specific SDMA engine)
+      for (int k = 0; k < count; k++) cpuStart[k] = Clock::now();
+      for (int sub = 0; sub < numSubIters; sub++) {
+        for (int k = 0; k < count; k++) {
+          TransferResources& rss = exeInfo.resources[first + k];
+          float* const src = rss.srcMem[0] + initOffset;
+          int const numDsts = (int)rss.dstMem.size();
+          hsa_signal_store_screlease(rss.signal, numDsts);
+          for (int d = 0; d < numDsts; d++) {
+            float* const dst = rss.dstMem[d] + initOffset;
+            if (!exeInfo.useSubIndices) {
+              ERR_CHECK(hsa_amd_memory_async_copy(dst, rss.dstAgent[d], src, rss.srcAgent,
+                                                  rss.numBytes, 0, NULL, rss.signal));
+            } else {
+              HSA_CALL(hsa_amd_memory_async_copy_on_engine(dst, rss.dstAgent[d], src, rss.srcAgent,
+                                                           rss.numBytes, 0, NULL, rss.signal,
+                                                           rss.sdmaEngineId, true));
+            }
           }
         }
         // Wait for SDMA transfer(s) to complete
-        while(hsa_signal_wait_scacquire(resources.signal,
-                                        HSA_SIGNAL_CONDITION_LT, 1, UINT64_MAX,
-                                        HSA_WAIT_STATE_ACTIVE) >= 1);
-      } while (++subIterations != cfg.general.numSubIterations);
+        for (int k = 0; k < count; k++) {
+          TransferResources& rss = exeInfo.resources[first + k];
+          while (hsa_signal_wait_scacquire(rss.signal, HSA_SIGNAL_CONDITION_LT, 1, UINT64_MAX,
+                                           HSA_WAIT_STATE_ACTIVE) >= 1);
+          if (sub == numSubIters - 1) cpuEnd[k] = Clock::now();
+        }
+      }
 #endif
     }
-    auto cpuDelta = std::chrono::high_resolution_clock::now() - cpuStart;
-    double cpuDeltaMsec = std::chrono::duration_cast<std::chrono::duration<double>>(cpuDelta).count() * 1000.0 / cfg.general.numSubIterations;
 
+    // Record per-Transfer timing
     if (iteration >= 0) {
-      double deltaMsec = cpuDeltaMsec;
-      if (!useSubIndices && !cfg.dma.useHsaCopy && cfg.general.useHipEvents) {
-        float gpuDeltaMsec;
-        ERR_CHECK(hipEventElapsedTime(&gpuDeltaMsec, startEvent, stopEvent));
-        deltaMsec = gpuDeltaMsec / cfg.general.numSubIterations;
+      for (int k = 0; k < count; k++) {
+        int const i = first + k;
+        double deltaMsec;
+        if (useHipEvents) {
+          float gpuDeltaMsec;
+          ERR_CHECK(hipEventElapsedTime(&gpuDeltaMsec, exeInfo.startEvents[i], exeInfo.stopEvents[i]));
+          deltaMsec = gpuDeltaMsec / numSubIters;
+        } else {
+          deltaMsec = std::chrono::duration_cast<std::chrono::duration<double>>(cpuEnd[k] - cpuStart[k]).count()
+                      * 1000.0 / numSubIters;
+        }
+        exeInfo.resources[i].totalDurationMsec += deltaMsec;
+        if (cfg.general.recordPerIteration)
+          exeInfo.resources[i].perIterMsec.push_back(deltaMsec);
       }
-      resources.totalDurationMsec += deltaMsec;
-      if (cfg.general.recordPerIteration)
-        resources.perIterMsec.push_back(deltaMsec);
     }
     return ERR_NONE;
   }
@@ -7152,18 +7182,17 @@ const auto& AmdSmiFabricInfoV1(const T& info)
     ERR_CHECK(hipSetDevice(exeIndex));
 
     int const numTransfers = (int)exeInfo.resources.size();
-    std::vector<ErrResult> tfrErr(numTransfers);
-    exeInfo.pool->ParallelFor(numTransfers, [&](int i) {
-      tfrErr[i] = ExecuteDmaTransfer(iteration,
-                                     exeInfo.useSubIndices,
-                                     exeIndex,
-                                     exeInfo.streams[i],
-                                     cfg.general.useHipEvents ? exeInfo.startEvents[i] : NULL,
-                                     cfg.general.useHipEvents ? exeInfo.stopEvents[i]  : NULL,
-                                     cfg,
-                                     exeInfo.resources[i]);
-    });
-    for (auto& e : tfrErr) ERR_CHECK(e);
+    if (!exeInfo.useSubIndices && !cfg.dma.useHsaCopy) {
+      // hipMemcpyAsync: this thread enqueues every Transfer, then waits (see ExecuteDmaTransfer)
+      ERR_CHECK(ExecuteDmaTransfer(iteration, cfg, exeIndex, exeInfo, 0, numTransfers));
+    } else {
+      // HSA copies bypass the HIP runtime; each Transfer is driven by its own pool thread
+      std::vector<ErrResult> tfrErr(numTransfers);
+      exeInfo.pool->ParallelFor(numTransfers, [&](int i) {
+        tfrErr[i] = ExecuteDmaTransfer(iteration, cfg, exeIndex, exeInfo, i, 1);
+      });
+      for (auto& e : tfrErr) ERR_CHECK(e);
+    }
 
     auto cpuDelta = std::chrono::high_resolution_clock::now() - cpuStart;
     double deltaMsec = std::chrono::duration_cast<std::chrono::duration<double>>(cpuDelta).count() * 1000.0 / cfg.general.numSubIterations;
