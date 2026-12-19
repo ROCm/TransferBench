@@ -3,6 +3,15 @@
 Documentation for TransferBench is available at
 [https://rocm.docs.amd.com/projects/TransferBench](https://rocm.docs.amd.com/projects/TransferBench).
 
+## v1.71.03
+### Fixed
+- DMA executor (`USE_DMA_EXEC=1`, the default) no longer dispatches a device's Transfers one worker thread per
+  Transfer. Simultaneous first-use `hipMemcpyAsync` calls from those threads could serialize behind a per-process
+  KFD mutex (lazy hardware queue creation), causing an intermittent, large bandwidth collapse on whichever Transfer
+  landed last in line. A single thread per device now issues all of that device's Transfers back-to-back, then
+  waits on all of them - removing the contention without reducing measured overlap. Does not affect the
+  sub-index-targeted or `USE_HSA_DMA=1` paths, which are unchanged
+
 ## v1.71.02
 ### Added
 - LaunchTransferBench.sh now supports bracketed range wildcards in the host list, e.g. `node[1..4]` or
