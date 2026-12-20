@@ -2551,6 +2551,20 @@ const auto& AmdSmiFabricInfoV1(const T& info)
                             i, maxSubExecToUse, t.numSubExecs, cfg.data.blockBytes});
       }
 
+      // The plain DMA-copy path (no subindex, no HSA copy) issues a device's Transfers serially
+      // from one thread, then waits on all of them afterward - see RunDmaExecutor. That means a
+      // Transfer may be waited on well after it has actually finished, so CPU wall-clock timing
+      // (USE_HIP_EVENTS=0) cannot be trusted to reflect its own duration; only the GPU-event
+      // timestamps recorded at issue/wait time (USE_HIP_EVENTS=1, the default) can.
+      if (t.exeDevice.exeType == EXE_GPU_DMA && t.exeSubIndex == -1 && !cfg.dma.useHsaCopy &&
+          !cfg.general.useHipEvents) {
+        errors.push_back({ERR_FATAL,
+                          "Transfer %d: USE_HIP_EVENTS=0 is not supported for the plain DMA-copy executor "
+                          "(USE_DMA_EXEC=1 without a subindex or USE_HSA_DMA=1) - use USE_HIP_EVENTS=1 (the default)",
+                          i});
+        hasFatalError = true;
+      }
+
       bool const isPingpong = t.numLaps > 0;
       if (t.numLaps < 0) {
         errors.push_back({ERR_FATAL,
@@ -7104,35 +7118,17 @@ const auto& AmdSmiFabricInfoV1(const T& info)
   // queue the hipMemcpyAsync call(s), without waiting for them to complete. Splitting this out
   // from the wait (FinishDmaTransfer, below) lets a single thread issue several Transfers for
   // the same device back-to-back with no blocking in between, while the device's SDMA engines
-  // still execute them concurrently once queued. cpuStart records the moment this Transfer's
-  // own work was issued, for FinishDmaTransfer to measure against - not the moment it's waited
-  // on, which (since Transfers for a device are now waited on in a serial loop after all of
-  // them are issued) can be much later for everything but the first Transfer in that loop.
-  //
-  // Why this exists: with one worker thread per Transfer (the previous behavior - see
-  // RunDmaExecutor), all of a device's Transfers make their first hipMemcpyAsync call at
-  // essentially the same instant. Streams are created once, in PrepareExecutor, and reused
-  // across iterations, so the hardware queue backing each stream is lazily created on exactly
-  // one of those calls - typically during the first warmup iteration, not every iteration. But
-  // that one collision is enough: the first real use of each of a device's N streams
-  // serializes behind a single per-process mutex in the KFD (kfd_ioctl_create_queue ->
-  // p->mutex; see kfd_chardev.c), producing a visible queueing ladder across the N threads,
-  // with the unlucky last thread waiting proportionally to N - up to several hundred ms in
-  // testing. If that lands during a warmup iteration it's invisible; if NUM_WARMUPS is too low,
-  // it shows up as an intermittent, large bandwidth collapse for whichever Transfer landed last
-  // in line - a dispatch-contention artifact, not a real bandwidth limit. Having one thread
-  // issue a device's Transfers serially removes the N-way concurrent race on that mutex;
-  // waiting on all of them only after they are all queued (not after each one individually)
-  // keeps the Transfers executing concurrently on the GPU, so this does not reduce the actual
-  // measured overlap.
-  static ErrResult IssueDmaTransfer(hipStream_t                                     const  stream,
-                                    hipEvent_t                                      const  startEvent,
-                                    ConfigOptions                                   const& cfg,
-                                    TransferResources&                                     resources,
-                                    std::chrono::high_resolution_clock::time_point&        cpuStart)
+  // still execute them concurrently once queued, instead of one worker thread per Transfer
+  // each independently blocking on its own stream (the previous behavior - see RunDmaExecutor).
+  // This requires GPU-event-based timing (USE_HIP_EVENTS=1, the default): see
+  // TransfersHaveErrors, which rejects USE_HIP_EVENTS=0 for this path, since CPU wall-clock
+  // timing of a Transfer that's waited on only after others ahead of it in the wait loop would
+  // not reflect that Transfer's own duration.
+  static ErrResult IssueDmaTransfer(hipStream_t   const  stream,
+                                    hipEvent_t    const  startEvent,
+                                    ConfigOptions const& cfg,
+                                    TransferResources&   resources)
   {
-    cpuStart = std::chrono::high_resolution_clock::now();
-
     int numDsts = (int)resources.dstMem.size();
     size_t const initOffset = cfg.data.byteOffset / sizeof(float);
     float* const src = resources.srcMem[0] + initOffset;
@@ -7166,17 +7162,15 @@ const auto& AmdSmiFabricInfoV1(const T& info)
   }
 
   // Wait phase of a plain DMA Transfer: record the stop event, block until the stream drains,
-  // and record per-Transfer timing against the cpuStart IssueDmaTransfer captured for this
-  // Transfer specifically (not "now", since by the time this runs for the Nth Transfer in the
-  // wait loop, the GPU may already have finished it - see IssueDmaTransfer above).
-  static ErrResult FinishDmaTransfer(int                                                    const  iteration,
-                                     hipStream_t                                             const  stream,
-                                     hipEvent_t                                              const  startEvent,
-                                     hipEvent_t                                              const  stopEvent,
-                                     ConfigOptions                                           const& cfg,
-                                     TransferResources&                                            resources,
-                                     std::chrono::high_resolution_clock::time_point          const& cpuStart)
+  // and record per-Transfer timing. See IssueDmaTransfer above.
+  static ErrResult FinishDmaTransfer(int           const  iteration,
+                                     hipStream_t   const  stream,
+                                     hipEvent_t    const  startEvent,
+                                     hipEvent_t    const  stopEvent,
+                                     ConfigOptions const& cfg,
+                                     TransferResources&   resources)
   {
+    auto cpuStart = std::chrono::high_resolution_clock::now();
     if (cfg.general.useHipEvents)
       ERR_CHECK(hipEventRecord(stopEvent, stream));
     ERR_CHECK(hipStreamSynchronize(stream));
@@ -7213,13 +7207,11 @@ const auto& AmdSmiFabricInfoV1(const T& info)
       // Common path: one thread (this one) issues every Transfer on this device serially, with
       // no waiting in between, then waits on all of them. See IssueDmaTransfer for why. The
       // device was already set above, once, for this thread - no need to repeat it per Transfer.
-      std::vector<std::chrono::high_resolution_clock::time_point> issueStart(numTransfers);
       for (int i = 0; i < numTransfers; i++) {
         tfrErr[i] = IssueDmaTransfer(exeInfo.streams[i],
                                      cfg.general.useHipEvents ? exeInfo.startEvents[i] : NULL,
                                      cfg,
-                                     exeInfo.resources[i],
-                                     issueStart[i]);
+                                     exeInfo.resources[i]);
       }
       for (auto& e : tfrErr) ERR_CHECK(e);
       for (int i = 0; i < numTransfers; i++) {
@@ -7228,8 +7220,7 @@ const auto& AmdSmiFabricInfoV1(const T& info)
                                       cfg.general.useHipEvents ? exeInfo.startEvents[i] : NULL,
                                       cfg.general.useHipEvents ? exeInfo.stopEvents[i]  : NULL,
                                       cfg,
-                                      exeInfo.resources[i],
-                                      issueStart[i]);
+                                      exeInfo.resources[i]);
       }
       for (auto& e : tfrErr) ERR_CHECK(e);
     } else {
