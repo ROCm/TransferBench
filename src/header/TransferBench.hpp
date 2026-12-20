@@ -6971,6 +6971,9 @@ const auto& AmdSmiFabricInfoV1(const T& info)
       // - Pingpong-only executors transfer no bytes, so report the exchange's wall time
       double const scale = 1000.0 / cfg.general.numSubIterations;
       if (numCopyTasks == 0) {
+        // Deliberately not scaled: the copy kernel repeats numSubIterations times internally,
+        // but the pingpong kernel is launched once and repeats numLaps times instead (divided
+        // out per Transfer further below), so cpuDelta already covers exactly one exchange.
         exeInfo.totalDurationMsec += hasPingpong
           ? std::chrono::duration_cast<std::chrono::duration<double>>(cpuDelta).count() * 1000.0
           : 0.0;
