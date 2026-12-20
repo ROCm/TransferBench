@@ -687,6 +687,7 @@ namespace TransferBench
   #define hipFuncCachePreferShared                           cudaFuncCachePreferShared
   #define hipMemcpyDefault                                   cudaMemcpyDefault
   #define hipMemcpyKind                                      cudaMemcpyKind
+  #define hipMemcpyDeviceToDevice                            cudaMemcpyDeviceToDevice
   #define hipMemcpyDeviceToHost                              cudaMemcpyDeviceToHost
   #define hipMemcpyHostToDevice                              cudaMemcpyHostToDevice
   #define hipSuccess                                         cudaSuccess
@@ -7141,9 +7142,10 @@ const auto& AmdSmiFabricInfoV1(const T& info)
 
     // Force the use of SDMA engine if possible
 #if defined(__HIP_PLATFORM_AMD__) && defined(HIP_VERSION_MAJOR) && (HIP_VERSION_MAJOR >= 6)
-    hipMemcpyKind memcpyKind = hipMemcpyDeviceToDeviceNoCU;
+    [[maybe_unused]] hipMemcpyKind memcpyKind = hipMemcpyDeviceToDeviceNoCU;
 #else
-    hipMemcpyKind memcpyKind = hipMemcpyDeviceToDevice;
+    // CUDA has no NoCU equivalent; unused entirely when CUMEM_ENABLED routes through cuMemcpyAsync
+    [[maybe_unused]] hipMemcpyKind memcpyKind = hipMemcpyDeviceToDevice;
 #endif
 
     int subIterations = 0;
@@ -10483,6 +10485,7 @@ const auto& AmdSmiFabricInfoV1(const T& info)
 #undef hipFuncCachePreferShared
 #undef hipMemcpyDefault
 #undef hipMemcpyKind
+#undef hipMemcpyDeviceToDevice
 #undef hipMemcpyDeviceToHost
 #undef hipMemcpyHostToDevice
 #undef hipSuccess
