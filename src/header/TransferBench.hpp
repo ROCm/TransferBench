@@ -7466,10 +7466,11 @@ const auto& AmdSmiFabricInfoV1(const T& info)
       for (auto& e : tfrErr) ERR_CHECK(e);
     } else {
       // Launch all Transfers in one kernel launch (avoid extra thread creation)
-      ExecuteTdmTransfer(iteration, exeInfo.totalSubExecs, exeInfo.subExecParamGpu, exeInfo.streams[0],
-                         cfg.general.useHipEvents ? exeInfo.startEvents[0] : NULL,
-                         cfg.general.useHipEvents ? exeInfo.stopEvents[0] : NULL,
-                         cfg, exeInfo.subExecParamHostAccessible, exeInfo.ldsBytesActual, exeInfo.resources[0]);
+      ERR_CHECK(ExecuteTdmTransfer(iteration, exeInfo.totalSubExecs, exeInfo.subExecParamGpu, exeInfo.streams[0],
+                                   cfg.general.useHipEvents ? exeInfo.startEvents[0] : NULL,
+                                   cfg.general.useHipEvents ? exeInfo.stopEvents[0] : NULL,
+                                   cfg, exeInfo.subExecParamHostAccessible, exeInfo.ldsBytesActual,
+                                   exeInfo.resources[0]));
     }
 
     if (iteration >= 0) {
