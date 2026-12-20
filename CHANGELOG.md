@@ -10,7 +10,11 @@ Documentation for TransferBench is available at
   KFD mutex (lazy hardware queue creation), causing an intermittent, large bandwidth collapse on whichever Transfer
   landed last in line. A single thread per device now issues all of that device's Transfers back-to-back, then
   waits on all of them - removing the contention without reducing measured overlap. Does not affect the
-  sub-index-targeted or `USE_HSA_DMA=1` paths, which are unchanged
+  sub-index-targeted or `USE_HSA_DMA=1` paths, which are unchanged. `USE_HIP_EVENTS=0` is now rejected for this
+  path, since host wall-clock timing cannot bracket an individual Transfer once they are issued as a group
+- TDM executor no longer ignores errors from its combined single-launch path (the default when
+  `USE_SINGLE_STREAM=1`). A failing kernel was swallowed and the run reported bandwidth derived from
+  subexecutor cycle counters that were never written
 
 ## v1.71.02
 ### Added
