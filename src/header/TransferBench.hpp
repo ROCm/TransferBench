@@ -687,6 +687,7 @@ namespace TransferBench
   #define hipFuncCachePreferShared                           cudaFuncCachePreferShared
   #define hipMemcpyDefault                                   cudaMemcpyDefault
   #define hipMemcpyKind                                      cudaMemcpyKind
+  #define hipMemcpyDeviceToDevice                            cudaMemcpyDeviceToDevice
   #define hipMemcpyDeviceToHost                              cudaMemcpyDeviceToHost
   #define hipMemcpyHostToDevice                              cudaMemcpyHostToDevice
   #define hipSuccess                                         cudaSuccess
@@ -2549,6 +2550,20 @@ const auto& AmdSmiFabricInfoV1(const T& info)
           errors.push_back({ERR_WARN,
                             "Transfer %d data size is too small - will only use %d of %d subexecutors due to blockBytes of %d",
                             i, maxSubExecToUse, t.numSubExecs, cfg.data.blockBytes});
+      }
+
+      // The plain DMA-copy path (no subindex, no HSA copy) issues a device's Transfers serially
+      // from one thread, then waits on all of them afterward - see RunDmaExecutor. That means a
+      // Transfer may be waited on well after it has actually finished, so CPU wall-clock timing
+      // (USE_HIP_EVENTS=0) cannot be trusted to reflect its own duration; only the GPU-event
+      // timestamps recorded at issue/wait time (USE_HIP_EVENTS=1, the default) can.
+      if (t.exeDevice.exeType == EXE_GPU_DMA && t.exeSubIndex == -1 && !cfg.dma.useHsaCopy &&
+          !cfg.general.useHipEvents) {
+        errors.push_back({ERR_FATAL,
+                          "Transfer %d: USE_HIP_EVENTS=0 is not supported for the plain DMA-copy executor "
+                          "(USE_DMA_EXEC=1 without a subindex or USE_HSA_DMA=1) - use USE_HIP_EVENTS=1 (the default)",
+                          i});
+        hasFatalError = true;
       }
 
       bool const isPingpong = t.numLaps > 0;
@@ -6957,6 +6972,9 @@ const auto& AmdSmiFabricInfoV1(const T& info)
       // - Pingpong-only executors transfer no bytes, so report the exchange's wall time
       double const scale = 1000.0 / cfg.general.numSubIterations;
       if (numCopyTasks == 0) {
+        // Deliberately not scaled: the copy kernel repeats numSubIterations times internally,
+        // but the pingpong kernel is launched once and repeats numLaps times instead (divided
+        // out per Transfer further below), so cpuDelta already covers exactly one exchange.
         exeInfo.totalDurationMsec += hasPingpong
           ? std::chrono::duration_cast<std::chrono::duration<double>>(cpuDelta).count() * 1000.0
           : 0.0;
@@ -7043,16 +7061,20 @@ const auto& AmdSmiFabricInfoV1(const T& info)
 // DMA Executor-related functions
 //========================================================================================
 
-  // Execute a single DMA Transfer
+  // Execute a single DMA Transfer via the HSA async-copy API. Used only for the sub-index-
+  // targeted and USE_HSA_DMA=1 paths, where each Transfer still runs on its own worker thread
+  // (see RunDmaExecutor) - not covered by the dispatch-serialization fix below. The plain
+  // DMA-copy path uses IssueDmaTransfer/FinishDmaTransfer instead.
   static ErrResult ExecuteDmaTransfer(int           const  iteration,
                                       bool          const  useSubIndices,
                                       int           const  exeIndex,
-                                      hipStream_t   const  stream,
-                                      hipEvent_t    const  startEvent,
-                                      hipEvent_t    const  stopEvent,
                                       ConfigOptions const& cfg,
                                       TransferResources&   resources)
   {
+#if defined(__NVCC__)
+    (void)iteration; (void)useSubIndices; (void)exeIndex; (void)cfg; (void)resources;
+    return {ERR_FATAL, "HSA copy not supported on NVIDIA hardware"};
+#else
     auto cpuStart = std::chrono::high_resolution_clock::now();
 
     int numDsts = (int)resources.dstMem.size();
@@ -7060,69 +7082,110 @@ const auto& AmdSmiFabricInfoV1(const T& info)
     int subIterations = 0;
     size_t const initOffset = cfg.data.byteOffset / sizeof(float);
     float* const src = resources.srcMem[0] + initOffset;
-    if (!useSubIndices && !cfg.dma.useHsaCopy) {
-      if (cfg.general.useHipEvents)
-        ERR_CHECK(hipEventRecord(startEvent, stream));
 
-      // Force the use of SDMA engine if possible
-#if defined(__HIP_PLATFORM_AMD__) && defined(HIP_VERSION_MAJOR) && (HIP_VERSION_MAJOR >= 6)
-      hipMemcpyKind memcpyKind = hipMemcpyDeviceToDeviceNoCU;
-#endif
-
-      // Use DMA copy engine
-      do {
-        // Queue for each output location
-        for (int dstIdx = 0; dstIdx < numDsts; dstIdx++) {
-          float* const dst = resources.dstMem[dstIdx] + initOffset;
-#if defined(CUMEM_ENABLED)
-          ERR_CHECK(cuMemcpyAsync((CUdeviceptr)dst,
-                                  (CUdeviceptr)src,
-                                  resources.numBytes, stream));
-#else
-          ERR_CHECK(hipMemcpyAsync(dst, src, resources.numBytes,
-                                   memcpyKind, stream));
-#endif
+    // Use HSA async copy
+    do {
+      hsa_signal_store_screlease(resources.signal, numDsts);
+      for (int dstIdx = 0; dstIdx < numDsts; dstIdx++) {
+        float* const dst = resources.dstMem[dstIdx] + initOffset;
+        if (!useSubIndices) {
+          ERR_CHECK(hsa_amd_memory_async_copy(dst, resources.dstAgent[dstIdx],
+                                              src, resources.srcAgent,
+                                              resources.numBytes, 0, NULL,
+                                              resources.signal));
+        } else {
+          HSA_CALL(hsa_amd_memory_async_copy_on_engine(dst, resources.dstAgent[dstIdx],
+                                                       src, resources.srcAgent,
+                                                       resources.numBytes, 0, NULL,
+                                                       resources.signal,
+                                                       resources.sdmaEngineId, true));
         }
-      } while (++subIterations != cfg.general.numSubIterations);
+      }
+      // Wait for SDMA transfer(s) to complete
+      while(hsa_signal_wait_scacquire(resources.signal,
+                                      HSA_SIGNAL_CONDITION_LT, 1, UINT64_MAX,
+                                      HSA_WAIT_STATE_ACTIVE) >= 1);
+    } while (++subIterations != cfg.general.numSubIterations);
 
-      if (cfg.general.useHipEvents)
-        ERR_CHECK(hipEventRecord(stopEvent, stream));
-      ERR_CHECK(hipStreamSynchronize(stream));
-    } else {
-#if defined(__NVCC__)
-      return {ERR_FATAL, "HSA copy not supported on NVIDIA hardware"};
-#else
-      // Use HSA async copy
-      do {
-        hsa_signal_store_screlease(resources.signal, numDsts);
-        for (int dstIdx = 0; dstIdx < numDsts; dstIdx++) {
-          float* const dst = resources.dstMem[dstIdx] + initOffset;
-          if (!useSubIndices) {
-            ERR_CHECK(hsa_amd_memory_async_copy(dst, resources.dstAgent[dstIdx],
-                                                src, resources.srcAgent,
-                                                resources.numBytes, 0, NULL,
-                                                resources.signal));
-          } else {
-            HSA_CALL(hsa_amd_memory_async_copy_on_engine(dst, resources.dstAgent[dstIdx],
-                                                         src, resources.srcAgent,
-                                                         resources.numBytes, 0, NULL,
-                                                         resources.signal,
-                                                         resources.sdmaEngineId, true));
-          }
-        }
-        // Wait for SDMA transfer(s) to complete
-        while(hsa_signal_wait_scacquire(resources.signal,
-                                        HSA_SIGNAL_CONDITION_LT, 1, UINT64_MAX,
-                                        HSA_WAIT_STATE_ACTIVE) >= 1);
-      } while (++subIterations != cfg.general.numSubIterations);
-#endif
+    auto cpuDelta = std::chrono::high_resolution_clock::now() - cpuStart;
+    double cpuDeltaMsec = std::chrono::duration_cast<std::chrono::duration<double>>(cpuDelta).count() * 1000.0 / cfg.general.numSubIterations;
+
+    if (iteration >= 0) {
+      resources.totalDurationMsec += cpuDeltaMsec;
+      if (cfg.general.recordPerIteration)
+        resources.perIterMsec.push_back(cpuDeltaMsec);
     }
+    return ERR_NONE;
+#endif
+  }
+
+  // Issue phase of a plain (non-HSA, non-subindices) DMA Transfer: record the start event and
+  // queue the hipMemcpyAsync call(s), without waiting for them to complete. Splitting this out
+  // from the wait (FinishDmaTransfer, below) lets a single thread issue several Transfers for
+  // the same device back-to-back with no blocking in between, while the device's SDMA engines
+  // still execute them concurrently once queued, instead of one worker thread per Transfer
+  // each independently blocking on its own stream (the previous behavior - see RunDmaExecutor).
+  // This requires GPU-event-based timing (USE_HIP_EVENTS=1, the default): see
+  // TransfersHaveErrors, which rejects USE_HIP_EVENTS=0 for this path, since CPU wall-clock
+  // timing of a Transfer that's waited on only after others ahead of it in the wait loop would
+  // not reflect that Transfer's own duration.
+  static ErrResult IssueDmaTransfer(hipStream_t   const  stream,
+                                    hipEvent_t    const  startEvent,
+                                    ConfigOptions const& cfg,
+                                    TransferResources&   resources)
+  {
+    int numDsts = (int)resources.dstMem.size();
+    size_t const initOffset = cfg.data.byteOffset / sizeof(float);
+    float* const src = resources.srcMem[0] + initOffset;
+
+    if (cfg.general.useHipEvents)
+      ERR_CHECK(hipEventRecord(startEvent, stream));
+
+    // Force the use of SDMA engine if possible
+#if defined(__HIP_PLATFORM_AMD__) && defined(HIP_VERSION_MAJOR) && (HIP_VERSION_MAJOR >= 6)
+    [[maybe_unused]] hipMemcpyKind memcpyKind = hipMemcpyDeviceToDeviceNoCU;
+#else
+    // CUDA has no NoCU equivalent; unused entirely when CUMEM_ENABLED routes through cuMemcpyAsync
+    [[maybe_unused]] hipMemcpyKind memcpyKind = hipMemcpyDeviceToDevice;
+#endif
+
+    int subIterations = 0;
+    do {
+      // Queue for each output location
+      for (int dstIdx = 0; dstIdx < numDsts; dstIdx++) {
+        float* const dst = resources.dstMem[dstIdx] + initOffset;
+#if defined(CUMEM_ENABLED)
+        ERR_CHECK(cuMemcpyAsync((CUdeviceptr)dst,
+                                (CUdeviceptr)src,
+                                resources.numBytes, stream));
+#else
+        ERR_CHECK(hipMemcpyAsync(dst, src, resources.numBytes,
+                                 memcpyKind, stream));
+#endif
+      }
+    } while (++subIterations != cfg.general.numSubIterations);
+    return ERR_NONE;
+  }
+
+  // Wait phase of a plain DMA Transfer: record the stop event, block until the stream drains,
+  // and record per-Transfer timing. See IssueDmaTransfer above.
+  static ErrResult FinishDmaTransfer(int           const  iteration,
+                                     hipStream_t   const  stream,
+                                     hipEvent_t    const  startEvent,
+                                     hipEvent_t    const  stopEvent,
+                                     ConfigOptions const& cfg,
+                                     TransferResources&   resources)
+  {
+    auto cpuStart = std::chrono::high_resolution_clock::now();
+    if (cfg.general.useHipEvents)
+      ERR_CHECK(hipEventRecord(stopEvent, stream));
+    ERR_CHECK(hipStreamSynchronize(stream));
     auto cpuDelta = std::chrono::high_resolution_clock::now() - cpuStart;
     double cpuDeltaMsec = std::chrono::duration_cast<std::chrono::duration<double>>(cpuDelta).count() * 1000.0 / cfg.general.numSubIterations;
 
     if (iteration >= 0) {
       double deltaMsec = cpuDeltaMsec;
-      if (!useSubIndices && !cfg.dma.useHsaCopy && cfg.general.useHipEvents) {
+      if (cfg.general.useHipEvents) {
         float gpuDeltaMsec;
         ERR_CHECK(hipEventElapsedTime(&gpuDeltaMsec, startEvent, stopEvent));
         deltaMsec = gpuDeltaMsec / cfg.general.numSubIterations;
@@ -7145,17 +7208,39 @@ const auto& AmdSmiFabricInfoV1(const T& info)
 
     int const numTransfers = (int)exeInfo.resources.size();
     std::vector<ErrResult> tfrErr(numTransfers);
-    exeInfo.pool->ParallelFor(numTransfers, [&](int i) {
-      tfrErr[i] = ExecuteDmaTransfer(iteration,
-                                     exeInfo.useSubIndices,
-                                     exeIndex,
-                                     exeInfo.streams[i],
+
+    if (!exeInfo.useSubIndices && !cfg.dma.useHsaCopy) {
+      // Common path: one thread (this one) issues every Transfer on this device serially, with
+      // no waiting in between, then waits on all of them. See IssueDmaTransfer for why. The
+      // device was already set above, once, for this thread - no need to repeat it per Transfer.
+      for (int i = 0; i < numTransfers; i++) {
+        tfrErr[i] = IssueDmaTransfer(exeInfo.streams[i],
                                      cfg.general.useHipEvents ? exeInfo.startEvents[i] : NULL,
-                                     cfg.general.useHipEvents ? exeInfo.stopEvents[i]  : NULL,
                                      cfg,
                                      exeInfo.resources[i]);
-    });
-    for (auto& e : tfrErr) ERR_CHECK(e);
+      }
+      for (auto& e : tfrErr) ERR_CHECK(e);
+      for (int i = 0; i < numTransfers; i++) {
+        tfrErr[i] = FinishDmaTransfer(iteration,
+                                      exeInfo.streams[i],
+                                      cfg.general.useHipEvents ? exeInfo.startEvents[i] : NULL,
+                                      cfg.general.useHipEvents ? exeInfo.stopEvents[i]  : NULL,
+                                      cfg,
+                                      exeInfo.resources[i]);
+      }
+      for (auto& e : tfrErr) ERR_CHECK(e);
+    } else {
+      // SubIndex-targeted / HSA-copy path: unchanged from prior releases. Not covered by the
+      // dispatch-contention fix above; each Transfer still runs on its own worker thread.
+      exeInfo.pool->ParallelFor(numTransfers, [&](int i) {
+        tfrErr[i] = ExecuteDmaTransfer(iteration,
+                                       exeInfo.useSubIndices,
+                                       exeIndex,
+                                       cfg,
+                                       exeInfo.resources[i]);
+      });
+      for (auto& e : tfrErr) ERR_CHECK(e);
+    }
 
     auto cpuDelta = std::chrono::high_resolution_clock::now() - cpuStart;
     double deltaMsec = std::chrono::duration_cast<std::chrono::duration<double>>(cpuDelta).count() * 1000.0 / cfg.general.numSubIterations;
@@ -7387,10 +7472,11 @@ const auto& AmdSmiFabricInfoV1(const T& info)
       for (auto& e : tfrErr) ERR_CHECK(e);
     } else {
       // Launch all Transfers in one kernel launch (avoid extra thread creation)
-      ExecuteTdmTransfer(iteration, exeInfo.totalSubExecs, exeInfo.subExecParamGpu, exeInfo.streams[0],
-                         cfg.general.useHipEvents ? exeInfo.startEvents[0] : NULL,
-                         cfg.general.useHipEvents ? exeInfo.stopEvents[0] : NULL,
-                         cfg, exeInfo.subExecParamHostAccessible, exeInfo.ldsBytesActual, exeInfo.resources[0]);
+      ERR_CHECK(ExecuteTdmTransfer(iteration, exeInfo.totalSubExecs, exeInfo.subExecParamGpu, exeInfo.streams[0],
+                                   cfg.general.useHipEvents ? exeInfo.startEvents[0] : NULL,
+                                   cfg.general.useHipEvents ? exeInfo.stopEvents[0] : NULL,
+                                   cfg, exeInfo.subExecParamHostAccessible, exeInfo.ldsBytesActual,
+                                   exeInfo.resources[0]));
     }
 
     if (iteration >= 0) {
@@ -10400,6 +10486,7 @@ const auto& AmdSmiFabricInfoV1(const T& info)
 #undef hipFuncCachePreferShared
 #undef hipMemcpyDefault
 #undef hipMemcpyKind
+#undef hipMemcpyDeviceToDevice
 #undef hipMemcpyDeviceToHost
 #undef hipMemcpyHostToDevice
 #undef hipSuccess
