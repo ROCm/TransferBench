@@ -1013,8 +1013,9 @@ const auto& AmdSmiFabricInfoV1(const T& info)
    * - Configuration for socket-based communicator is read via environment variables
    *   - TB_NUM_RANKS:   Total number of processes (only variable required on rank 0; rank 0 logs how workers should connect)
    *   - TB_RANK:        Rank of this process (0-based); defaults to 0 if unset or empty
-   *   - TB_MASTER_ADDR: Rank 0 address for workers to connect; optional on rank 0 (auto-detected IPv4 after listen)
+   *   - TB_MASTER_ADDR: Rank 0 address (IPv4 or IPv6) for workers to connect; optional on rank 0 (auto-detected after listen)
    *   - TB_MASTER_IFACE: Optional interface name when auto-detecting rank-0 address (e.g. eth0)
+   *   - TB_MASTER_ADDR_FAMILY: Optional family preference for auto-detection (4 or 6); defaults to preferring IPv4
    *   - TB_MASTER_PORT: Port for communication (default: 29500)
    */
   class System
@@ -8833,72 +8834,101 @@ const auto& AmdSmiFabricInfoV1(const T& info)
 
   namespace detail {
 
-  inline std::string FormatIpv4(struct in_addr const& addr)
+  inline std::string FormatAddr(sockaddr const* sa, socklen_t len)
   {
-    char buf[INET_ADDRSTRLEN];
-    if (inet_ntop(AF_INET, &addr, buf, sizeof(buf)))
+    char buf[NI_MAXHOST];
+    if (sa && getnameinfo(sa, len, buf, sizeof(buf), nullptr, 0, NI_NUMERICHOST) == 0)
       return std::string(buf);
     return std::string();
   }
 
-  inline bool IsUsableIpv4(sockaddr_in const* sin)
+  inline bool IsUsableAddr(sockaddr const* sa)
   {
-    if (!sin || sin->sin_family != AF_INET)
+    if (!sa)
       return false;
-    uint32_t a = ntohl(sin->sin_addr.s_addr);
-    if (a == INADDR_ANY || a == INADDR_NONE)
-      return false;
-    if ((a >> 24) == 127)
-      return false;
-    return true;
+    if (sa->sa_family == AF_INET) {
+      auto* sin = reinterpret_cast<sockaddr_in const*>(sa);
+      uint32_t a = ntohl(sin->sin_addr.s_addr);
+      if (a == INADDR_ANY || a == INADDR_NONE)
+        return false;
+      if ((a >> 24) == 127)
+        return false;
+      return true;
+    }
+    if (sa->sa_family == AF_INET6) {
+      auto* sin6 = reinterpret_cast<sockaddr_in6 const*>(sa);
+      if (IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr))
+        return false;
+      if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr))
+        return false;
+      return true;
+    }
+    return false;
   }
 
-  // IPv4 to advertise when TB_MASTER_ADDR is unset on rank 0 (after listen).
-  inline std::string DetectPrimaryIpv4(char const* preferredIface)
+  // Address to advertise when TB_MASTER_ADDR is unset on rank 0 (after listen).
+  // Prefers IPv4 over IPv6 for backward compatibility unless preferredFamily forces one
+  // (TB_MASTER_ADDR_FAMILY=4 or 6).
+  inline std::string DetectPrimaryAddr(char const* preferredIface, int preferredFamily)
   {
     ifaddrs* ifap = nullptr;
     if (getifaddrs(&ifap) != 0)
       return std::string();
 
-    auto tryPick = [&](bool allowLinkLocal) -> std::string {
+    auto tryPick = [&](int family, bool allowLinkLocal) -> std::string {
       for (ifaddrs* ifa = ifap; ifa; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != family)
           continue;
         if (ifa->ifa_flags & IFF_LOOPBACK)
           continue;
         if (!(ifa->ifa_flags & IFF_UP))
           continue;
-        auto* sin = reinterpret_cast<sockaddr_in*>(ifa->ifa_addr);
-        if (!IsUsableIpv4(sin))
+        if (!IsUsableAddr(ifa->ifa_addr))
           continue;
         if (preferredIface && preferredIface[0]) {
           if (!ifa->ifa_name || strcmp(ifa->ifa_name, preferredIface) != 0)
             continue;
-        } else {
-          uint32_t a = ntohl(sin->sin_addr.s_addr);
-          if (!allowLinkLocal && (a & 0xffff0000) == 0xa9fe0000)
-            continue;
+        } else if (!allowLinkLocal) {
+          if (family == AF_INET) {
+            auto* sin = reinterpret_cast<sockaddr_in*>(ifa->ifa_addr);
+            uint32_t a = ntohl(sin->sin_addr.s_addr);
+            if ((a & 0xffff0000) == 0xa9fe0000)
+              continue;
+          } else {
+            auto* sin6 = reinterpret_cast<sockaddr_in6*>(ifa->ifa_addr);
+            if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr))
+              continue;
+          }
         }
-        return FormatIpv4(sin->sin_addr);
+        socklen_t len = (family == AF_INET) ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
+        return FormatAddr(ifa->ifa_addr, len);
       }
       return std::string();
     };
 
+    int order[2];
+    int count;
+    if (preferredFamily == 4)      { order[0] = AF_INET;  count = 1; }
+    else if (preferredFamily == 6) { order[0] = AF_INET6; count = 1; }
+    else                            { order[0] = AF_INET;  order[1] = AF_INET6; count = 2; }
+
     std::string chosen;
     if (preferredIface && preferredIface[0]) {
-      chosen = tryPick(true);
+      for (int i = 0; i < count && chosen.empty(); i++)
+        chosen = tryPick(order[i], true);
       freeifaddrs(ifap);
       return chosen;
     }
 
-    chosen = tryPick(false);
-    if (chosen.empty())
-      chosen = tryPick(true);
+    for (int i = 0; i < count && chosen.empty(); i++)
+      chosen = tryPick(order[i], false);
+    for (int i = 0; i < count && chosen.empty(); i++)
+      chosen = tryPick(order[i], true);
     freeifaddrs(ifap);
     return chosen;
   }
 
-  inline bool ResolveMasterAddrV4(char const* host, int port, sockaddr_in* out, char const** gaiErr)
+  inline bool ResolveMasterAddr(char const* host, int port, sockaddr_storage* out, socklen_t* outLen, char const** gaiErr)
   {
     *gaiErr = nullptr;
     if (!host || !host[0] || !out)
@@ -8907,7 +8937,7 @@ const auto& AmdSmiFabricInfoV1(const T& info)
     snprintf(portBuf, sizeof(portBuf), "%d", port);
     addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family   = AF_INET;
+    hints.ai_family   = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo* res = nullptr;
     int gai = getaddrinfo(host, portBuf, &hints, &res);
@@ -8916,8 +8946,10 @@ const auto& AmdSmiFabricInfoV1(const T& info)
       return false;
     }
     for (addrinfo* p = res; p; p = p->ai_next) {
-      if (p->ai_family == AF_INET && p->ai_addrlen >= sizeof(sockaddr_in)) {
-        memcpy(out, p->ai_addr, sizeof(sockaddr_in));
+      if ((p->ai_family == AF_INET || p->ai_family == AF_INET6) &&
+          p->ai_addrlen <= sizeof(sockaddr_storage)) {
+        memcpy(out, p->ai_addr, p->ai_addrlen);
+        *outLen = (socklen_t)p->ai_addrlen;
         freeaddrinfo(res);
         return true;
       }
@@ -8970,26 +9002,51 @@ const auto& AmdSmiFabricInfoV1(const T& info)
     // Rank 0 acts as server for others to connect to
     int opt = 1;
     if (rank == 0) {
-      // Create listening socket
-      listenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      if (listenSocket == -1) {
-        Log("[ERROR] Unable to create listener socket\n");
-        exit(1);
+      // Create listening socket. Prefer dual-stack IPv6 (accepts IPv4-mapped
+      // connections too); fall back to IPv4-only if IPv6 is unavailable
+      // (e.g. disabled at the kernel level).
+      bool dualStack = false;
+      listenSocket = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+      if (listenSocket != -1) {
+        int v6only = 0;
+        setsockopt(listenSocket, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        setsockopt(listenSocket, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        sockaddr_in6 serverAddr6;
+        memset(&serverAddr6, 0, sizeof(serverAddr6));
+        serverAddr6.sin6_family = AF_INET6;
+        serverAddr6.sin6_addr   = in6addr_any;
+        serverAddr6.sin6_port   = htons(masterPort);
+
+        if (bind(listenSocket, (sockaddr*)&serverAddr6, sizeof(serverAddr6)) == 0) {
+          dualStack = true;
+        } else {
+          close(listenSocket);
+          listenSocket = -1;
+        }
       }
 
-      // Allow address reuse
-      setsockopt(listenSocket, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+      if (!dualStack) {
+        listenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listenSocket == -1) {
+          Log("[ERROR] Unable to create listener socket\n");
+          exit(1);
+        }
 
-      // Bind to port
-      sockaddr_in serverAddr;
-      memset(&serverAddr, 0, sizeof(serverAddr));
-      serverAddr.sin_family      = AF_INET;
-      serverAddr.sin_addr.s_addr = INADDR_ANY;
-      serverAddr.sin_port        = htons(masterPort);
+        // Allow address reuse
+        setsockopt(listenSocket, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-      if (bind(listenSocket, (sockaddr*)&serverAddr, sizeof(serverAddr)) == -1) {
-        Log("[ERROR] Failed to bind listen socket\n");
-        exit(1);
+        // Bind to port
+        sockaddr_in serverAddr4;
+        memset(&serverAddr4, 0, sizeof(serverAddr4));
+        serverAddr4.sin_family      = AF_INET;
+        serverAddr4.sin_addr.s_addr = INADDR_ANY;
+        serverAddr4.sin_port        = htons(masterPort);
+
+        if (bind(listenSocket, (sockaddr*)&serverAddr4, sizeof(serverAddr4)) == -1) {
+          Log("[ERROR] Failed to bind listen socket\n");
+          exit(1);
+        }
       }
 
       if (listen(listenSocket, numRanks) == -1) {
@@ -8998,17 +9055,19 @@ const auto& AmdSmiFabricInfoV1(const T& info)
       }
 
       if (masterAddr.empty()) {
-        char const* ifaceEnv = getenv("TB_MASTER_IFACE");
-        masterAddr = detail::DetectPrimaryIpv4(ifaceEnv);
+        char const* ifaceEnv  = getenv("TB_MASTER_IFACE");
+        char const* familyEnv = getenv("TB_MASTER_ADDR_FAMILY");
+        int preferredFamily = familyEnv ? atoi(familyEnv) : 0;
+        masterAddr = detail::DetectPrimaryAddr(ifaceEnv, preferredFamily);
         if (masterAddr.empty()) {
-          Log("[ERROR] TB_MASTER_ADDR not set and could not detect a primary IPv4 for workers");
+          Log("[ERROR] TB_MASTER_ADDR not set and could not detect a primary address for workers");
           if (ifaceEnv && ifaceEnv[0])
             Log(" (check TB_MASTER_IFACE=%s)\n", ifaceEnv);
           else
             Log(" (set TB_MASTER_ADDR or TB_MASTER_IFACE)\n");
           exit(1);
         }
-        Log("[INFO] TB_MASTER_ADDR not set; using detected IPv4 %s\n", masterAddr.c_str());
+        Log("[INFO] TB_MASTER_ADDR not set; using detected address %s\n", masterAddr.c_str());
       }
 
       Log("[INFO] Socket rank 0: on each other host set TB_RANK to a unique value in 1..%d, then for example:\n",
@@ -9020,7 +9079,7 @@ const auto& AmdSmiFabricInfoV1(const T& info)
           numRanks - 1, masterAddr.c_str(), masterPort);
 
       for (int i = 1; i < numRanks; i++) {
-        sockaddr_in clientAddr;
+        sockaddr_storage clientAddr;
         socklen_t clientAddrLen = sizeof(clientAddr);
 
         auto clientSocket = accept(listenSocket, (sockaddr*)&clientAddr, &clientAddrLen);
@@ -9056,22 +9115,22 @@ const auto& AmdSmiFabricInfoV1(const T& info)
       }
       Log("[INFO] %d other rank(s) have connected\n", numRanks - 1);
     } else {
-      // All other ranks connect to rank 0
-      int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-      if (sock == -1) {
-        Log("[ERROR] Failed to create socket\n");
-        exit(1);
-      }
-
-      sockaddr_in serverAddr;
-      memset(&serverAddr, 0, sizeof(serverAddr));
-      serverAddr.sin_family = AF_INET;
+      // All other ranks connect to rank 0. Resolve the address first so the
+      // socket can be created with a family that matches the resolved address.
+      sockaddr_storage serverAddr;
+      socklen_t serverAddrLen = 0;
       char const* gaiErr = nullptr;
-      if (!detail::ResolveMasterAddrV4(masterAddr.c_str(), masterPort, &serverAddr, &gaiErr)) {
+      if (!detail::ResolveMasterAddr(masterAddr.c_str(), masterPort, &serverAddr, &serverAddrLen, &gaiErr)) {
         if (gaiErr)
           Log("[ERROR] Invalid master address '%s': %s\n", masterAddr.c_str(), gaiErr);
         else
           Log("[ERROR] Invalid master address: %s\n", masterAddr.c_str());
+        exit(1);
+      }
+
+      int sock = socket(serverAddr.ss_family, SOCK_STREAM, IPPROTO_TCP);
+      if (sock == -1) {
+        Log("[ERROR] Failed to create socket\n");
         exit(1);
       }
 
@@ -9081,7 +9140,7 @@ const auto& AmdSmiFabricInfoV1(const T& info)
       int maxRetries = 50;
       bool connected = false;
       for (int retry = 0; retry < maxRetries; retry++) {
-        if (connect(sock, (sockaddr*)&serverAddr, sizeof(serverAddr)) == 0) {
+        if (connect(sock, (sockaddr*)&serverAddr, serverAddrLen) == 0) {
           connected = true;
           break;
         }

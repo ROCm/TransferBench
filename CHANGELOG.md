@@ -3,6 +3,15 @@
 Documentation for TransferBench is available at
 [https://rocm.docs.amd.com/projects/TransferBench](https://rocm.docs.amd.com/projects/TransferBench).
 
+## v1.71.04
+### Added
+- Socket-mode multi-node communicator now supports IPv6, in addition to IPv4. `TB_MASTER_ADDR` accepts an IPv6
+  literal (including a link-local address with a `%iface` zone ID) or a hostname that only resolves to IPv6. Rank 0
+  listens dual-stack, so IPv4 and IPv6 workers can connect to the same listener. Address auto-detection (when
+  `TB_MASTER_ADDR` is unset on rank 0) still prefers IPv4 by default for backward compatibility; the new
+  `TB_MASTER_ADDR_FAMILY=4|6` overrides that preference. `LaunchTransferBench.sh` falls back to resolving hosts over
+  IPv6 when no IPv4 address is available
+
 ## v1.71.03
 ### Fixed
 - DMA executor (`USE_DMA_EXEC=1`, the default) no longer dispatches a device's Transfers one worker thread per

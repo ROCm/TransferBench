@@ -409,19 +409,21 @@ cleanup() {
 trap cleanup INT TERM
 
 # SSH aliases defined in ssh_config are only understood by the SSH client, so workers
-# calling getaddrinfo() on one would fail. Expand to the underlying host and prefer a
-# literal IPv4, since the master address is resolved remotely and only over AF_INET.
+# calling getaddrinfo() on one would fail. Expand to the underlying host and resolve to
+# a literal address, since the master address is resolved remotely. Prefers IPv4 for
+# backward compatibility, falling back to IPv6 if no IPv4 address is available.
 resolve_master_addr() {
-    local host="$1" addr ipv4
+    local host="$1" addr resolved
     addr=$(ssh -G -- "$host" 2>/dev/null | awk '/^hostname /{print $2; exit}')
     [[ -z "$addr" ]] && addr="$host"
 
-    if [[ ! "$addr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        ipv4=$(getent ahostsv4 "$addr" 2>/dev/null | awk 'NR==1{print $1}')
-        if [[ -n "$ipv4" ]]; then
-            addr="$ipv4"
+    if [[ ! "$addr" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "$addr" != *:* ]]; then
+        resolved=$(getent ahostsv4 "$addr" 2>/dev/null | awk 'NR==1{print $1}')
+        [[ -z "$resolved" ]] && resolved=$(getent ahostsv6 "$addr" 2>/dev/null | awk 'NR==1{print $1}')
+        if [[ -n "$resolved" ]]; then
+            addr="$resolved"
         else
-            echo "WARNING: Could not resolve '$host' to an IPv4 address" >&2
+            echo "WARNING: Could not resolve '$host' to an IPv4 or IPv6 address" >&2
             echo "         Workers must be able to resolve '$addr' themselves" >&2
         fi
     fi

@@ -44,7 +44,7 @@ THE SOFTWARE.
 #include <random>
 #include <time.h>
 
-#define CLIENT_VERSION "03"
+#define CLIENT_VERSION "04"
 
 #include "TransferBench.hpp"
 using namespace TransferBench;
@@ -443,8 +443,9 @@ public:
     printf(" TB_DUMP_CFG_FILE    - Writes executed transfers to a config file\n");
     printf(" TB_DUMP_LINES       - Dumps randomized input-line statistics for FILL_COMPRESS setup\n");
     printf(" TB_FORCE_SINGLE_POD - Forces all ranks into one pod (skips pod query)\n");
-    printf(" TB_MASTER_ADDR      - Rank 0 hostname or IPv4 for workers; optional on rank 0 (auto-detected if unset)\n");
-    printf(" TB_MASTER_IFACE     - When TB_MASTER_ADDR unset on rank 0, optional interface for IPv4 detection (e.g. eth0)\n");
+    printf(" TB_MASTER_ADDR      - Rank 0 hostname, IPv4, or IPv6 address for workers; optional on rank 0 (auto-detected if unset)\n");
+    printf(" TB_MASTER_ADDR_FAMILY - When TB_MASTER_ADDR unset on rank 0, optional family preference for auto-detection (4 or 6; default: prefer 4)\n");
+    printf(" TB_MASTER_IFACE     - When TB_MASTER_ADDR unset on rank 0, optional interface for address auto-detection (e.g. eth0)\n");
     printf(" TB_MASTER_PORT      - Used to set Rank 0 port for socket communicator (default: 29500)\n");
     printf(" TB_NIC_FILTER       - Regex filter to limit NIC visibility for NIC executors\n");
     printf(" TB_NUM_RANKS        - Total ranks for socket mode (>=2); alone on rank 0 starts listener and logs worker env\n");
