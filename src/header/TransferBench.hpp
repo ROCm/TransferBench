@@ -7071,6 +7071,10 @@ const auto& AmdSmiFabricInfoV1(const T& info)
                                       ConfigOptions const& cfg,
                                       TransferResources&   resources)
   {
+#if defined(__NVCC__)
+    (void)iteration; (void)useSubIndices; (void)exeIndex; (void)cfg; (void)resources;
+    return {ERR_FATAL, "HSA copy not supported on NVIDIA hardware"};
+#else
     auto cpuStart = std::chrono::high_resolution_clock::now();
 
     int numDsts = (int)resources.dstMem.size();
@@ -7079,9 +7083,6 @@ const auto& AmdSmiFabricInfoV1(const T& info)
     size_t const initOffset = cfg.data.byteOffset / sizeof(float);
     float* const src = resources.srcMem[0] + initOffset;
 
-#if defined(__NVCC__)
-    return {ERR_FATAL, "HSA copy not supported on NVIDIA hardware"};
-#else
     // Use HSA async copy
     do {
       hsa_signal_store_screlease(resources.signal, numDsts);
@@ -7105,7 +7106,6 @@ const auto& AmdSmiFabricInfoV1(const T& info)
                                       HSA_SIGNAL_CONDITION_LT, 1, UINT64_MAX,
                                       HSA_WAIT_STATE_ACTIVE) >= 1);
     } while (++subIterations != cfg.general.numSubIterations);
-#endif
 
     auto cpuDelta = std::chrono::high_resolution_clock::now() - cpuStart;
     double cpuDeltaMsec = std::chrono::duration_cast<std::chrono::duration<double>>(cpuDelta).count() * 1000.0 / cfg.general.numSubIterations;
@@ -7116,6 +7116,7 @@ const auto& AmdSmiFabricInfoV1(const T& info)
         resources.perIterMsec.push_back(cpuDeltaMsec);
     }
     return ERR_NONE;
+#endif
   }
 
   // Issue phase of a plain (non-HSA, non-subindices) DMA Transfer: record the start event and
