@@ -398,7 +398,7 @@ Socket-related variables
       - Total number of processes.
 
     * - ``TB_MASTER_ADDR``
-      - IP address of rank 0, used by the socket communicator.
+      - Hostname, IPv4, or IPv6 address of rank 0, used by the socket communicator.
 
     * - ``TB_MASTER_PORT``
       - Port for rank coordination. Default: ``29500``.
@@ -407,7 +407,10 @@ Socket-related variables
       - When set, only rank 0 produces output. Useful for multinode socket mode.
 
     * - ``TB_MASTER_IFACE``
-      - When ``TB_MASTER_ADDR`` is unset on rank 0, the optional network interface used for IPv4 address detection (for example, ``eth0``).
+      - When ``TB_MASTER_ADDR`` is unset on rank 0, the optional network interface used for address auto-detection (IPv4 or IPv6; for example, ``eth0``).
+
+    * - ``TB_MASTER_ADDR_FAMILY``
+      - When ``TB_MASTER_ADDR`` is unset on rank 0, the optional address family preference for auto-detection (``4`` or ``6``). Defaults to preferring IPv4.
 
     * - ``TB_SEND_USLEEP``
       - Microseconds to sleep after each socket ``SendData`` call. Default: ``0``. Useful for diagnosing socket stability.
